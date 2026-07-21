@@ -12,7 +12,7 @@
 | # | Тема | Файлы | Статус |
 |---|------|-------|--------|
 | 1 | Точка входа и общая архитектура | `src/index.ts`, `src/socket/index.ts`, `src/logger.ts` | ✅ |
-| 2 | Конфигурация | `src/config/index.ts`, `.env.example` | ⬜ |
+| 2 | Конфигурация | `src/config/index.ts`, `.env.example` | ✅ |
 | 3 | База данных и Prisma | `prisma/schema.prisma`, `prisma/migrations/`, `src/prisma/client.ts` | ⬜ |
 | 4 | Redis-клиент | `src/redis/client.ts` | ⬜ |
 | 5 | Аутентификация | `src/middleware/auth.ts`, `src/modules/auth/` | ⬜ |
@@ -146,3 +146,108 @@
 - **Запуск локально:** `npm run dev` (watch), либо `npm run build && npm start`.
   Полный стек с Postgres/Redis/MinIO/coturn — `docker-compose up`.
 - **Проверка живости:** `GET /health` → `{ "ok": true }`.
+
+---
+
+## 2. Конфигурация
+
+**Файлы:** `src/config/index.ts`, `.env.example`
+
+### Что это за модуль
+
+Единая точка чтения настроек рантайма. Весь бекенд получает параметры **только**
+отсюда — прямых обращений к `process.env` в доменном коде быть не должно.
+Модуль экспортирует один объект `config`, собранный из переменных окружения с
+подстановкой значений по умолчанию, поэтому приложение запускается «из коробки»
+даже без `.env` (с dev-дефолтами).
+
+### Как устроено (`src/config/index.ts`)
+
+```ts
+import 'dotenv/config';        // (1) грузим .env ещё до чтения process.env
+export const config = { … };   // (2) плоский объект с секциями
+```
+
+1. `import 'dotenv/config'` стоит **первой строкой**: побочный импорт заполняет
+   `process.env` значениями из `.env` до того, как ниже вычислятся поля `config`.
+   Тот же импорт есть и в `src/index.ts` — dotenv идемпотентен, повторный вызов
+   безвреден, но именно импорт внутри `config` гарантирует корректность при любом
+   порядке загрузки модулей.
+2. Каждое поле — это `process.env.X` с **фолбэком** через `||`. Числовые значения
+   оборачиваются в `Number(...)`, булевы выводятся из `NODE_ENV`.
+
+Секции объекта и их назначение:
+
+| Секция | Поле | Переменная окружения | Дефолт | Кто читает |
+|--------|------|----------------------|--------|-----------|
+| — | `port` | `PORT` | `3000` | `src/index.ts` (порт HTTP-сервера) |
+| `jwt` | `secret` | `JWT_SECRET` | `dev-secret-change-in-production` | `middleware/auth` (подпись/проверка), `socket/index` (handshake) |
+| `jwt` | `accessTtl` | `JWT_ACCESS_TTL` | `15m` | `middleware/auth` (TTL access-токена) |
+| `jwt` | `refreshTtl` | `JWT_REFRESH_TTL` | `30d` | зарезервировано (refresh-токенов ещё нет) |
+| `database` | `url` | `DATABASE_URL` | `''` | см. примечание ниже |
+| `redis` | `url` | `REDIS_URL` | `redis://localhost:6379` | `src/redis/client` |
+| `apns` | `keyPath` / `keyId` / `teamId` / `bundleId` | `APNS_KEY_PATH` / `APNS_KEY_ID` / `APNS_TEAM_ID` / `APNS_BUNDLE_ID` | `''` | `modules/notifications` (push через APNs) |
+| `apns` | `production` | выводится из `NODE_ENV === 'production'` | `false` | `modules/notifications` (выбор prod/sandbox APNs) |
+| `turn` | `server` / `secret` / `ttl` | `TURN_SERVER` / `TURN_SECRET` / `TURN_TTL` | `''` / `''` / `3600` | `modules/calls` (выдача TURN-креденшелов клиенту) |
+
+> **Примечание про `database.url`.** Поле есть в `config`, но доменный код его
+> напрямую не использует: Prisma читает `DATABASE_URL` из окружения
+> самостоятельно (через `datasource db { url = env("DATABASE_URL") }` в
+> `schema.prisma`). Держите обе переменные согласованными — они указывают на одну
+> и ту же БД.
+
+### `.env.example`
+
+Это шаблон окружения: скопируйте его в `.env` (`cp .env.example .env`) и
+подставьте реальные значения перед локальным запуском. Важно понимать, что
+`.env.example` **шире**, чем объект `config` — часть переменных потребляется не
+TypeScript-кодом, а инфраструктурой:
+
+| Группа переменных | Кто реально читает | Статус в коде бекенда |
+|-------------------|--------------------|-----------------------|
+| `PORT`, `JWT_*`, `REDIS_URL`, `DATABASE_URL`, `TURN_*`, `APNS_*`, `NODE_ENV` | `config` / Prisma | используются |
+| `POSTGRES_USER/PASSWORD/DB`, `MINIO_ROOT_USER/PASSWORD` | `docker-compose.yml` (init контейнеров) | инфраструктура, не через `config` |
+| `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` | — | заготовка под медиа (модуль `media` — заглушка, тема 11) |
+| `SMS_PROVIDER`, `TWILIO_*` | — | заготовка под SMS/OTP (пока логин без верификации) |
+
+То есть наличие переменной в `.env.example` ещё не значит, что она подключена в
+коде: S3/MinIO и SMS/Twilio присутствуют «на вырост».
+
+### Взаимосвязи с другими модулями
+
+`config` — низкоуровневая зависимость: он **ни от чего не зависит** (кроме
+dotenv) и импортируется многими модулями. Актуальные потребители:
+
+```
+                         src/config/index.ts
+                                  │
+      ┌───────────┬───────────────┼───────────────┬───────────────┐
+      ▼           ▼               ▼               ▼               ▼
+ src/index.ts  middleware/    src/redis/     modules/calls   modules/
+ (port)        auth (jwt)     client (redis) (turn)          notifications
+                  ▲                                          (apns)
+                  │
+            socket/index.ts (jwt.secret на handshake)
+```
+
+- `src/index.ts` — тема 1 (порт HTTP-сервера).
+- `src/middleware/auth` и `src/socket/index` — тема 5 (общий `jwt.secret` для
+  REST и Socket.IO; секрет должен совпадать, иначе токены REST не пройдут по WS).
+- `src/redis/client` — тема 4 (строка подключения Redis).
+- `src/modules/calls` — тема 8 (генерация временных TURN-креденшелов из
+  `turn.secret` + `turn.ttl`).
+- `src/modules/notifications` — тема 10 (инициализация APNs-провайдера).
+
+### Как использовать / расширять
+
+- **Добавить новый параметр:** объявите поле в `config` с фолбэком
+  (`process.env.NEW_VAR || '<default>'`), добавьте переменную в `.env.example`,
+  импортируйте `config` в нужном модуле. Не читайте `process.env` напрямую в
+  доменном коде — так конфиг остаётся единственным источником правды.
+- **Числа и булевы:** приводите тип на месте (`Number(process.env.X) || N`);
+  `process.env` всегда строковый, забытое приведение — частый источник багов.
+- **Продакшн-чек-лист:** обязательно переопределите `JWT_SECRET` (дефолт
+  небезопасен), задайте реальные `DATABASE_URL`, `REDIS_URL`, `TURN_*`, `APNS_*`
+  и выставьте `NODE_ENV=production` (влияет на выбор боевого APNs-окружения).
+- **Секреты не коммитим:** в репозитории лежит только `.env.example`; сам `.env`
+  должен быть в `.gitignore`.
