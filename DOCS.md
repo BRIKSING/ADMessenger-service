@@ -12,7 +12,7 @@
 | # | Тема | Файлы | Статус |
 |---|------|-------|--------|
 | 1 | Точка входа и общая архитектура | `src/index.ts`, `src/socket/index.ts`, `src/logger.ts` | ✅ |
-| 2 | Конфигурация | `src/config/index.ts`, `.env.example` | ⬜ |
+| 2 | Конфигурация | `src/config/index.ts`, `.env.example` | ✅ |
 | 3 | База данных и Prisma | `prisma/schema.prisma`, `prisma/migrations/`, `src/prisma/client.ts` | ⬜ |
 | 4 | Redis-клиент | `src/redis/client.ts` | ⬜ |
 | 5 | Аутентификация | `src/middleware/auth.ts`, `src/modules/auth/` | ⬜ |
@@ -146,3 +146,107 @@
 - **Запуск локально:** `npm run dev` (watch), либо `npm run build && npm start`.
   Полный стек с Postgres/Redis/MinIO/coturn — `docker-compose up`.
 - **Проверка живости:** `GET /health` → `{ "ok": true }`.
+
+---
+
+## 2. Конфигурация
+
+**Файлы:** `src/config/index.ts`, `.env.example`
+
+### Что это за модуль
+
+Единая точка чтения runtime-настроек. Весь бекенд берёт параметры **только**
+отсюда — код не обращается к `process.env` напрямую (за одним исключением:
+`NODE_ENV` читается внутри самого конфига). Такой подход даёт три вещи: типовую
+структуру настроек, значения по умолчанию для локальной разработки и одно место,
+куда смотреть, чтобы понять «что вообще настраивается».
+
+Модуль экспортирует один замороженный по смыслу объект `config` (собирается один
+раз при импорте). Первая строка файла — `import 'dotenv/config'`, поэтому даже
+если кто-то импортирует `config` раньше, чем точка входа успела подтянуть `.env`,
+переменные окружения всё равно будут загружены.
+
+### Структура `config`
+
+| Ключ | Переменные окружения | Значение по умолчанию | Назначение |
+|------|----------------------|-----------------------|------------|
+| `port` | `PORT` | `3000` | Порт HTTP + Socket.IO сервера |
+| `jwt.secret` | `JWT_SECRET` | `dev-secret-change-in-production` | Секрет подписи/проверки JWT |
+| `jwt.accessTtl` | `JWT_ACCESS_TTL` | `15m` | TTL access-токена |
+| `jwt.refreshTtl` | `JWT_REFRESH_TTL` | `30d` | TTL refresh-токена (refresh пока не реализован) |
+| `database.url` | `DATABASE_URL` | `''` | Строка подключения PostgreSQL (для Prisma) |
+| `redis.url` | `REDIS_URL` | `redis://localhost:6379` | Строка подключения Redis |
+| `apns.keyPath` | `APNS_KEY_PATH` | `''` | Путь к `.p8`-ключу APNs |
+| `apns.keyId` | `APNS_KEY_ID` | `''` | Key ID ключа APNs |
+| `apns.teamId` | `APNS_TEAM_ID` | `''` | Team ID Apple-аккаунта |
+| `apns.bundleId` | `APNS_BUNDLE_ID` | `''` | Bundle ID приложения (topic пуша) |
+| `apns.production` | `NODE_ENV` | `false` | `true`, если `NODE_ENV === 'production'` → прод-шлюз APNs |
+| `turn.server` | `TURN_SERVER` | `''` | Адрес TURN-сервера (WebRTC NAT traversal) |
+| `turn.secret` | `TURN_SECRET` | `''` | Общий секрет для генерации TURN-креденшелов |
+| `turn.ttl` | `TURN_TTL` | `3600` | Время жизни TURN-креденшела, сек |
+
+Числовые поля (`port`, `turn.ttl`) прогоняются через `Number(...) || <default>`:
+пустая или нечисловая переменная окружения молча откатывается к дефолту.
+
+### Что важно знать про значения по умолчанию
+
+- **`jwt.secret`** имеет «рабочий» дефолт `dev-secret-change-in-production`. Это
+  удобно для локального старта, но **в проде обязательно переопределять** —
+  иначе токены подписываются публично известным секретом. Тот же секрет
+  используется и REST-мидлварью, и хендшейком сокета (см. ниже).
+- **`database.url`** по умолчанию **пустая строка** — без `DATABASE_URL` Prisma
+  не подключится. Это осознанно: у БД нет разумного локального дефолта.
+- **`apns.*`** и **`turn.*`** по умолчанию пустые — соответствующие фичи (пуши,
+  TURN) просто не активируются, пока не заданы переменные.
+
+### Взаимосвязи с другими модулями
+
+`config` — лист графа зависимостей: он ни от чего внутри проекта не зависит (кроме
+`dotenv`), а импортируется почти отовсюду. Кто и что именно берёт:
+
+| Потребитель | Файл | Использует |
+|-------------|------|-----------|
+| Точка входа | `src/index.ts` | `config.port` |
+| Хендшейк сокета | `src/socket/index.ts` | `config.jwt.secret` |
+| Auth-мидлварь | `src/middleware/auth.ts` | `config.jwt.secret`, `config.jwt.accessTtl` |
+| Redis-клиент | `src/redis/client.ts` | `config.redis.url` |
+| Пуш-уведомления | `src/modules/notifications/notifications.service.ts` | весь `config.apns` |
+| TURN-креденшелы | `src/modules/calls/calls.routes.ts` | `config.turn.{server,secret,ttl}` |
+
+Важный инвариант: **JWT подписывается и проверяется одним и тем же
+`config.jwt.secret`** в трёх местах — при выпуске токена (`signToken` в
+`middleware/auth.ts`), при проверке REST-запроса (`requireAuth`) и при
+Socket.IO-хендшейке (`src/socket/index.ts`). Меняя секрет, вы инвалидируете все
+выданные токены разом.
+
+### `.env.example` — шаблон окружения
+
+`.env.example` — эталонный список переменных для копирования в `.env`
+(`cp .env.example .env`). Он шире, чем то, что читает `config`, потому что
+описывает **весь стек `docker-compose`**, а не только Node-процесс:
+
+- **Читаются кодом:** `PORT`, `DATABASE_URL`, `REDIS_URL`, `JWT_SECRET`,
+  `JWT_ACCESS_TTL`, `JWT_REFRESH_TTL`, `TURN_SERVER`, `TURN_SECRET`, `APNS_*`,
+  `NODE_ENV`.
+- **Пока не читаются кодом** (заготовки под будущие модули / инфраструктуру):
+  - `S3_*`, `MINIO_*` — MinIO/S3 для медиа (модуль `media` — заглушка);
+  - `SMS_PROVIDER`, `TWILIO_*` — отправка OTP/SMS (в текущей авторизации SMS нет);
+  - `POSTGRES_USER/PASSWORD/DB` — переменные контейнера Postgres в
+    `docker-compose` (в саму строку `DATABASE_URL` их значения должны совпадать).
+
+То есть наличие переменной в `.env.example` **не гарантирует**, что она уже
+используется в коде — часть из них зарезервирована под нереализованные фичи.
+
+### Как использовать / расширять
+
+- **Добавить новый параметр:** дописать поле в объект `config`
+  (`src/config/index.ts`) с чтением из `process.env.X` и разумным дефолтом, затем
+  добавить переменную в `.env.example`. Импортировать в коде через
+  `import { config } from '../config'` — **не** обращаться к `process.env`
+  напрямую, чтобы не растаскивать конфигурацию по кодовой базе.
+- **Локальный запуск:** `cp .env.example .env`, при необходимости поправить
+  значения, затем `npm run dev`. Для полного стека — `docker-compose up`
+  (compose сам прокидывает переменные из `.env` в контейнеры).
+- **Прод-чеклист:** обязательно задать `JWT_SECRET`, `DATABASE_URL`, `REDIS_URL`;
+  для пушей — заполнить `APNS_*`; для звонков за NAT — `TURN_SERVER`/`TURN_SECRET`
+  и выставить `NODE_ENV=production` (переключает APNs на прод-шлюз).
