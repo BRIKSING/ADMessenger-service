@@ -12,7 +12,7 @@
 | # | Тема | Файлы | Статус |
 |---|------|-------|--------|
 | 1 | Точка входа и общая архитектура | `src/index.ts`, `src/socket/index.ts`, `src/logger.ts` | ✅ |
-| 2 | Конфигурация | `src/config/index.ts`, `.env.example` | ⬜ |
+| 2 | Конфигурация | `src/config/index.ts`, `.env.example` | ✅ |
 | 3 | База данных и Prisma | `prisma/schema.prisma`, `prisma/migrations/`, `src/prisma/client.ts` | ⬜ |
 | 4 | Redis-клиент | `src/redis/client.ts` | ⬜ |
 | 5 | Аутентификация | `src/middleware/auth.ts`, `src/modules/auth/` | ⬜ |
@@ -146,3 +146,110 @@
 - **Запуск локально:** `npm run dev` (watch), либо `npm run build && npm start`.
   Полный стек с Postgres/Redis/MinIO/coturn — `docker-compose up`.
 - **Проверка живости:** `GET /health` → `{ "ok": true }`.
+
+---
+
+## 2. Конфигурация
+
+**Файлы:** `src/config/index.ts`, `.env.example`
+
+### Что это за модуль
+
+Единая точка чтения всех настроек рантайма. Весь бекенд берёт параметры **не из
+`process.env` напрямую**, а из типизированного объекта `config`, который
+экспортируется из `src/config/index.ts`. Это даёт три вещи:
+
+- один список всех переменных окружения с их значениями по умолчанию;
+- приведение типов в одном месте (`Number(...)`, булев флаг `production`);
+- отсутствие «магических» `process.env.XXX`, разбросанных по коду.
+
+### Как устроено (`src/config/index.ts`)
+
+Первая строка файла — `import 'dotenv/config'`. Она подхватывает `.env` из
+корня проекта и наполняет `process.env` **до** того, как ниже будут прочитаны
+значения. Поэтому важно, чтобы `config` импортировался только после загрузки
+`dotenv` (в `src/index.ts` это уже гарантировано — там `dotenv/config`
+импортируется самым первым, см. тему 1).
+
+Далее объявляется единственный экспорт — константа `config`, сгруппированная по
+доменам:
+
+| Секция | Ключ | Переменная окружения | Значение по умолчанию | Назначение |
+|--------|------|----------------------|-----------------------|------------|
+| — | `port` | `PORT` | `3000` | Порт HTTP+Socket.IO сервера |
+| `jwt` | `secret` | `JWT_SECRET` | `dev-secret-change-in-production` | Секрет подписи JWT (REST и сокеты) |
+| `jwt` | `accessTtl` | `JWT_ACCESS_TTL` | `15m` | TTL access-токена |
+| `jwt` | `refreshTtl` | `JWT_REFRESH_TTL` | `30d` | TTL refresh-токена (задел, refresh ещё не реализован) |
+| `database` | `url` | `DATABASE_URL` | `''` | Строка подключения PostgreSQL (для Prisma) |
+| `redis` | `url` | `REDIS_URL` | `redis://localhost:6379` | Строка подключения Redis |
+| `apns` | `keyPath` | `APNS_KEY_PATH` | `''` | Путь к `.p8`-ключу Apple Push |
+| `apns` | `keyId` | `APNS_KEY_ID` | `''` | Key ID ключа APNs |
+| `apns` | `teamId` | `APNS_TEAM_ID` | `''` | Team ID Apple-аккаунта |
+| `apns` | `bundleId` | `APNS_BUNDLE_ID` | `''` | Bundle ID приложения (topic пуша) |
+| `apns` | `production` | `NODE_ENV` | `false` | `true`, если `NODE_ENV === 'production'` → прод-шлюз APNs |
+| `turn` | `server` | `TURN_SERVER` | `''` | Адрес TURN-сервера для WebRTC |
+| `turn` | `secret` | `TURN_SECRET` | `''` | Секрет для генерации временных TURN-кредов |
+| `turn` | `ttl` | `TURN_TTL` | `3600` | TTL временных TURN-кредов, сек |
+
+Числовые значения (`port`, `turn.ttl`) прогоняются через `Number(...)` с
+фолбэком (`Number(process.env.PORT) || 3000`), поэтому пустая или битая строка
+не уронит приложение, а откатится к дефолту. Флаг `apns.production` —
+производный: он не читает отдельную переменную, а выводится из `NODE_ENV`.
+
+### Значения по умолчанию и безопасность
+
+Дефолты подобраны так, чтобы сервис **поднимался локально без единой заданной
+переменной** (кроме `DATABASE_URL`, без которой Prisma не подключится). Но два
+дефолта опасны в проде и должны быть переопределены:
+
+- `jwt.secret` = `dev-secret-change-in-production` — с дефолтным секретом любой
+  может подделать токен. Обязательно задавайте `JWT_SECRET` в проде.
+- CORS сокет-сервера открыт (`origin: '*'`, см. тему 1) — конфиг это не
+  ограничивает.
+
+### `.env.example` — шаблон окружения
+
+`.env.example` — образец, который копируют в `.env` перед запуском
+(`cp .env.example .env`). Он покрывает не только переменные, читаемые `config`,
+но и параметры инфраструктуры из `docker-compose` и будущих модулей. Категории:
+
+- **Ядро:** `NODE_ENV`, `PORT`.
+- **Хранилища:** `DATABASE_URL`, `REDIS_URL`, а также `POSTGRES_*` (их читает
+  контейнер Postgres в `docker-compose`, а не код) и `MINIO_ROOT_*`.
+- **JWT:** `JWT_SECRET`, `JWT_ACCESS_TTL`, `JWT_REFRESH_TTL`.
+- **S3/MinIO:** `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` —
+  задел под медиа-модуль (пока не подключён в коде, см. тему 11).
+- **WebRTC:** `TURN_SERVER`, `TURN_SECRET` (TURN, тема 8).
+- **SMS:** `SMS_PROVIDER`, `TWILIO_*` — задел под OTP-верификацию (сейчас логин
+  без SMS, см. тему 5).
+- **APNs:** `APNS_KEY_PATH`, `APNS_KEY_ID`, `APNS_TEAM_ID`, `APNS_BUNDLE_ID`
+  (пуши, тема 10).
+
+> ⚠️ Расхождение, о котором стоит помнить: часть переменных из `.env.example`
+> (`S3_*`, `SMS_PROVIDER`, `TWILIO_*`, `MINIO_*`, `POSTGRES_*`) **пока не
+> читаются** объектом `config` — это плейсхолдеры под будущие модули либо
+> настройки, потребляемые напрямую Docker/Prisma. И наоборот, `TURN_TTL`
+> используется в `config`, но в `.env.example` его нет (работает дефолт `3600`).
+
+### Взаимосвязи с другими модулями
+
+`config` — «лист» графа зависимостей: он ни от чего внутри проекта не зависит
+(только от `dotenv` и `process.env`), но от него зависят почти все:
+
+- `src/index.ts` — `config.port` (тема 1);
+- `src/middleware/auth` и `src/socket` — `config.jwt.secret` и TTL (темы 1, 5);
+- `src/prisma/client` — через `DATABASE_URL` (тема 3);
+- `src/redis/client` — `config.redis.url` (тема 4);
+- модуль звонков — `config.turn.*` для TURN-кредов (тема 8);
+- модуль уведомлений — `config.apns.*` (тема 10).
+
+### Как использовать / расширять
+
+- **Прочитать настройку:** `import { config } from '../config'` и обращаться к
+  полю (`config.jwt.secret`). Не тянуть `process.env` напрямую в бизнес-коде.
+- **Добавить новую переменную:** объявить поле в `config` с приведением типа и
+  дефолтом (`foo: process.env.FOO || 'default'`), продублировать её в
+  `.env.example` с примером значения — чтобы шаблон оставался полным.
+- **Локальный запуск:** `cp .env.example .env`, при необходимости
+  отредактировать значения, затем `npm run dev`. В Docker переменные приходят из
+  `docker-compose.yml` / окружения контейнера.
