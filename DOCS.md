@@ -13,7 +13,7 @@
 |---|------|-------|--------|
 | 1 | Точка входа и общая архитектура | `src/index.ts`, `src/socket/index.ts`, `src/logger.ts` | ✅ |
 | 2 | Конфигурация | `src/config/index.ts`, `.env.example` | ✅ |
-| 3 | База данных и Prisma | `prisma/schema.prisma`, `prisma/migrations/`, `src/prisma/client.ts` | ⬜ |
+| 3 | База данных и Prisma | `prisma/schema.prisma`, `prisma/migrations/`, `src/prisma/client.ts` | ✅ |
 | 4 | Redis-клиент | `src/redis/client.ts` | ⬜ |
 | 5 | Аутентификация | `src/middleware/auth.ts`, `src/modules/auth/` | ⬜ |
 | 6 | Пользователи и контакты | `src/modules/users/` | ⬜ |
@@ -251,3 +251,168 @@ dotenv) и импортируется многими модулями. Акту�
   и выставьте `NODE_ENV=production` (влияет на выбор боевого APNs-окружения).
 - **Секреты не коммитим:** в репозитории лежит только `.env.example`; сам `.env`
   должен быть в `.gitignore`.
+
+---
+
+## 3. База данных и Prisma
+
+**Файлы:** `prisma/schema.prisma`, `prisma/migrations/`, `src/prisma/client.ts`
+
+### Что это за модуль
+
+Слой хранения данных всего бекенда. В качестве СУБД используется **PostgreSQL**,
+доступ к ней идёт **только** через [Prisma ORM](https://www.prisma.io/) — прямого
+SQL или другого драйвера в коде нет. Модуль состоит из трёх частей:
+
+- **`prisma/schema.prisma`** — декларативная схема данных (источник правды): из
+  неё Prisma генерирует типизированный клиент и SQL-миграции.
+- **`prisma/migrations/`** — версионированная история изменений схемы в виде
+  чистого SQL; именно она применяется к боевой БД.
+- **`src/prisma/client.ts`** — единственный экземпляр (`singleton`) сгенериро­
+  ванного `PrismaClient`, через который весь доменный код читает и пишет данные.
+
+### Клиент-синглтон (`src/prisma/client.ts`)
+
+```ts
+import { PrismaClient } from '@prisma/client';
+
+const prisma = new PrismaClient({
+  datasources: {
+    db: {
+      url: `${process.env.DATABASE_URL}${process.env.DATABASE_URL?.includes('?') ? '&' : '?'}connection_limit=20&pool_timeout=10`,
+    },
+  },
+});
+
+export default prisma;
+```
+
+Ключевые моменты:
+
+- **Один экземпляр на процесс.** Модуль экспортирует `prisma` по умолчанию;
+  каждый сервис/роут импортирует именно его (`import prisma from '../../prisma/client'`).
+  Нельзя создавать `new PrismaClient()` в отдельных модулях — иначе пул соединений
+  размножится и Postgres упрётся в лимит подключений.
+- **Пул соединений.** К `DATABASE_URL` на лету дописываются query-параметры
+  `connection_limit=20` и `pool_timeout=10` (сек). Код аккуратно выбирает
+  разделитель: `&`, если в URL уже есть `?`, иначе `?`. Это единственное место,
+  где строка подключения модифицируется в рантайме.
+- **Источник `DATABASE_URL`.** Клиент читает переменную окружения напрямую (не
+  через объект `config`). То же значение использует и сам Prisma CLI при
+  миграциях — держите переменную согласованной (см. примечание про `database.url`
+  в теме 2).
+
+### Модель данных (`prisma/schema.prisma`)
+
+**Enum-типы:**
+
+| Enum | Значения | Где применяется |
+|------|----------|-----------------|
+| `DevicePlatform` | `IOS`, `ANDROID` | `DeviceToken.platform` |
+| `DeviceTokenType` | `APNS`, `APNS_VOIP`, `FCM` | `DeviceToken.type` (выбор транспорта пуша) |
+| `ChatType` | `DIRECT`, `GROUP` | `Chat.type` |
+| `MessageType` | `TEXT`, `SYSTEM` | `Message.type` (системные события чата) |
+| `CallType` | `VOICE`, `VIDEO` | `CallLog.type` |
+| `CallStatus` | `ACCEPTED`, `DECLINED`, `MISSED` | `CallLog.status` |
+
+**Таблицы (модели):**
+
+| Модель | PK | Назначение | Тема |
+|--------|-----|-----------|------|
+| `User` | `id` (uuid) | Профиль пользователя; `phone` и `username` — уникальны; `lastSeen` для presence | 5, 6 |
+| `Contact` | `(ownerId, contactId)` | Записная книжка: направленная связь «владелец → контакт» | 6 |
+| `Block` | `(blockerId, blockedId)` | Чёрный список: кто кого заблокировал | 6 |
+| `DeviceToken` | `id` (uuid) | Токены устройств для пушей; `token` уникален; `updatedAt` авто-обновляется | 10 |
+| `Chat` | `id` (uuid) | Диалог (`DIRECT`) или группа (`GROUP`); у группы есть `name`/`avatarUrl` | 7 |
+| `ChatMember` | `(chatId, userId)` | Участие пользователя в чате; `lastReadAt` — курсор прочтения | 7 |
+| `Message` | `id` (uuid) | Сообщение; поддерживает ответы (`replyToId`), правку (`editedAt`) и мягкое удаление (`deletedAt`) | 7 |
+| `MessageRead` | `(messageId, userId)` | Отметки «прочитано» — по ним клиент рисует галочки | 7 |
+| `CallLog` | `id` (uuid) | Журнал звонков (инициатор/цель, тип, статус, тайминги) | 8 |
+
+**Идентификаторы и ключи.** Сущности верхнего уровня используют строковые
+`uuid` (`@default(uuid())`). Связующие таблицы (`Contact`, `Block`, `ChatMember`,
+`MessageRead`) — составные первичные ключи из двух внешних ключей, что
+естественным образом запрещает дубликаты связей.
+
+**Связи (граф отношений вокруг `User`):**
+
+```
+                         ┌───────────┐
+              contacts   │           │  chatMemberships
+          ┌──────────────┤   User    ├──────────────┐
+          ▼              │  (центр)  │               ▼
+      Contact / Block    └─┬───┬───┬─┘          ChatMember ── Chat
+   (контакты, блокировки)  │   │   │                            │
+                sent-      │   │   │  device-                   │ messages
+                Messages   │   │   │  Tokens                    ▼
+                    ▼      │   │   ▼                         Message ──┐
+                 Message ──┘   │  DeviceToken                  │  reads │ replyTo
+                    │          │                               ▼        │ (self-ref)
+                    │ reads    │ initiated/received       MessageRead   │
+                    ▼          ▼  Calls                                 │
+               MessageRead   CallLog                        Message ◄───┘
+```
+
+Особенности связей:
+
+- **`Message` ссылается сам на себя** (`replyTo` / `replies`, отношение `"ReplyTo"`)
+  — так реализуются ответы (reply) на сообщения.
+- **Двойные связи с `User`** размечены именованными отношениями, чтобы Prisma не
+  путал стороны: `Contact` — `ContactOwner`/`ContactEntry`, `Block` —
+  `Blocker`/`Blocked`, `CallLog` — `Initiator`/`Target`.
+- **Индекс `@@index([chatId, createdAt(sort: Desc)])`** на `Message` — под
+  курсорную пагинацию истории чата (свежие сверху), см. тему 7.
+
+### Миграции (`prisma/migrations/`)
+
+- `migration_lock.toml` фиксирует провайдер (`postgresql`) — не редактируйте
+  вручную, файл коммитится в git.
+- Единственная на сегодня миграция `20260502100834_init/migration.sql` создаёт все
+  enum-типы, таблицы, уникальные индексы (`User.phone`, `User.username`,
+  `DeviceToken.token`), индекс по `Message` и все внешние ключи. FK объявлены с
+  `ON DELETE RESTRICT ON UPDATE CASCADE`, кроме `Message.replyToId`, у которого
+  `ON DELETE SET NULL` (удаление исходного сообщения не рушит ответы).
+
+> ⚠️ **Дрейф схемы.** Поле `ChatMember.lastReadAt` присутствует в `schema.prisma`,
+> но в init-миграции колонки нет — миграция для него ещё не сгенерирована. При
+> накатывании миграций на чистую БД этой колонки не будет, а `prisma migrate dev`
+> обнаружит рассинхрон. Перед деплоем сгенерируйте недостающую миграцию
+> (`npm run prisma:migrate`) и закоммитьте её.
+
+### Взаимосвязи с другими модулями
+
+`src/prisma/client` — низкоуровневая зависимость слоя данных: сам он зависит
+только от сгенерированного `@prisma/client` и `DATABASE_URL`, а импортируется
+почти всеми доменными модулями:
+
+```
+        src/prisma/client.ts  (единый PrismaClient)
+                   ▲
+   ┌───────┬───────┼────────┬────────┬─────────────┐
+   │       │       │        │        │             │
+ auth   users   chats    calls   presence     notifications
+(тема5) (тема6) (тема7)  (тема8)  (тема9)        (тема10)
+```
+
+- Схема — общий словарь для всех модулей: типы моделей (`User`, `Chat`,
+  `Message`, `CallLog`, …) импортируются из `@prisma/client` в сервисах.
+- `config.database.url` (тема 2) и `DATABASE_URL` должны указывать на одну БД.
+- Инфраструктурно контейнер `postgres:16` из `docker-compose.yml` поднимает саму
+  БД; строку подключения задаёт `.env`.
+
+### Как использовать / расширять
+
+- **Изменить схему:** отредактируйте `schema.prisma`, затем
+  `npm run prisma:migrate` (dev — создаёт и применяет миграцию) либо
+  `npm run prisma:deploy` (prod — только применяет уже готовые миграции).
+- **Обновить типы клиента:** после правок схемы выполните
+  `npm run prisma:generate`, иначе TypeScript не увидит новые поля/модели.
+- **Запрос из кода:** `import prisma from '<путь>/prisma/client'` и вызывайте
+  `prisma.<model>.<operation>(...)` (`findMany`, `create`, `update`, …). Не
+  создавайте отдельных экземпляров `PrismaClient`.
+- **Мягкое удаление и правки:** для `Message` не удаляйте строки физически —
+  проставляйте `deletedAt`/`editedAt` (логика в теме 7), иначе поедут ответы
+  (`replyTo`) и отметки прочтения.
+- **Транзакции:** для операций, затрагивающих несколько таблиц (например, создать
+  `Chat` + `ChatMember`), используйте `prisma.$transaction([...])`, чтобы не
+  оставить БД в промежуточном состоянии.
