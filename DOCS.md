@@ -15,7 +15,7 @@
 | 2 | Конфигурация | `src/config/index.ts`, `.env.example` | ✅ |
 | 3 | База данных и Prisma | `prisma/schema.prisma`, `prisma/migrations/`, `src/prisma/client.ts` | ✅ |
 | 4 | Redis-клиент | `src/redis/client.ts` | ✅ |
-| 5 | Аутентификация | `src/middleware/auth.ts`, `src/modules/auth/` | ⬜ |
+| 5 | Аутентификация | `src/middleware/auth.ts`, `src/modules/auth/` | ✅ |
 | 6 | Пользователи и контакты | `src/modules/users/` | ⬜ |
 | 7 | Чаты | `src/modules/chats/` | ⬜ |
 | 8 | Звонки и WebRTC-сигналинг | `src/modules/calls/` | ⬜ |
@@ -539,3 +539,133 @@ export default redis;
   `docker-compose`; адрес — в `.env` (`REDIS_URL`). Если Redis не запущен,
   приложение стартует (из-за `lazyConnect`), но операции presence будут падать —
   смотрите лог по префиксу `[Redis]`.
+
+---
+
+## 5. Аутентификация
+
+**Файлы:** `src/middleware/auth.ts`, `src/modules/auth/auth.routes.ts`
+
+### Что это за модуль
+
+Слой аутентификации бекенда. Отвечает за две вещи:
+
+- **выдачу токенов** — по номеру телефона выпускается JWT (`POST /auth/login`);
+- **проверку токенов** — на каждом защищённом REST-роуте и на handshake
+  Socket.IO подпись JWT валидируется, а полезная нагрузка кладётся в `req.user` /
+  `socket.user`.
+
+Схема **stateless**: сервер не хранит сессий. Всё, что нужно для авторизации
+запроса, содержится в самом токене (`userId`, `phone`) и проверяется общим
+секретом `config.jwt.secret`. Refresh-токенов пока нет — выпускается только
+короткоживущий access-токен (по умолчанию TTL `15m`, тема 2).
+
+> **Важно (текущее состояние).** Логин **не верифицирует** владение номером:
+> нет OTP/SMS-шага. Любой, кто передал валидный по формату номер `+7XXXXXXXXXX`,
+> получает токен, а несуществующий пользователь при этом **создаётся на лету**.
+> Это осознанное упрощение для разработки (см. комментарий «тестовая авторизация
+> по телефону без OTP» в коде). Перед продом сюда встраивается SMS/OTP — заготовка
+> под провайдера уже есть в `.env.example` (`SMS_PROVIDER`, `TWILIO_*`, тема 2).
+
+### Мидлварь и хелперы (`src/middleware/auth.ts`)
+
+Модуль экспортирует тип и две функции.
+
+**`interface JwtPayload { userId: string; phone: string }`** — форма полезной
+нагрузки токена. Через `declare global { namespace Express { interface Request {
+user: JwtPayload } } }` тип `Request.user` расширяется глобально, поэтому в любом
+роуте после `requireAuth` доступен типизированный `req.user` без приведения.
+
+**`requireAuth(req, res, next)`** — Express-мидлварь защиты роутов:
+
+1. Читает заголовок `Authorization`; если его нет или он не начинается с
+   `Bearer ` — отвечает `401 { error: 'Unauthorized' }` и прерывает цепочку.
+2. Отрезает префикс `Bearer ` (`header.slice(7)`) и проверяет токен через
+   `jwt.verify(token, config.jwt.secret)`.
+3. При успехе кладёт декодированный payload в `req.user` и вызывает `next()`.
+4. При любой ошибке верификации (истёк срок, битая подпись) — `401
+   { error: 'Invalid token' }`.
+
+**`signAccessToken(payload): string`** — подписывает access-токен тем же
+секретом с TTL из `config.jwt.accessTtl`. Единственный потребитель — роут
+логина.
+
+> Оба направления (подпись и проверка) используют **один и тот же**
+> `config.jwt.secret`. Тот же секрет применяет и handshake Socket.IO
+> (`src/socket/index.ts`, тема 1) — поэтому токен, выданный по REST, годится и
+> для WS-подключения. Рассинхрон секрета между инстансами сразу ломает WS-вход.
+
+### Роуты (`src/modules/auth/auth.routes.ts`)
+
+Роутер монтируется в `src/index.ts` под префиксом `/auth` (тема 1). Входные
+данные валидируются через **zod** (`safeParse` → `400` с
+`error.flatten()` при невалидности).
+
+**`POST /auth/login`** — вход/регистрация по номеру телефона (без OTP):
+
+- Тело: `{ phone: "+7XXXXXXXXXX", displayName?: string }`. Схема `loginSchema`
+  требует строгий формат номера (`/^\+7\d{10}$/`); `displayName` опционален
+  (1–64 символа).
+- Ищет пользователя по `phone` (`prisma.user.findUnique`). Если не найден —
+  **создаёт** нового (`displayName` ← переданное имя или сам номер) и логирует
+  `[auth] new user registered`. Если найден — логирует `[auth] login`.
+- Выпускает токен `signAccessToken({ userId, phone })` и отвечает
+  `{ accessToken, user: { id, phone, displayName } }`.
+
+**`GET /auth/me`** — профиль текущего пользователя. Защищён `requireAuth`; берёт
+`req.user.userId`, читает `prisma.user.findUnique` и возвращает запись `User`
+целиком (`404 { error: 'User not found' }`, если пользователь удалён, но токен
+ещё валиден).
+
+### Взаимосвязи с другими модулями
+
+```
+        config.jwt (secret, accessTtl)      ◄── ENV: JWT_SECRET / JWT_ACCESS_TTL
+                 │  (тема 2)
+                 ▼
+        src/middleware/auth.ts
+        ├── signAccessToken ──► modules/auth/auth.routes (POST /auth/login)
+        ├── requireAuth ──────► защищённые REST-роуты:
+        │        /auth/me, /users/*, /chats/*, /calls/*  (темы 6–8)
+        └── JwtPayload (тип) ─► src/socket/index.ts handshake (тема 1)
+                                        │  проверка того же секрета
+                                        ▼
+                                 socket.user на всех сокет-обработчиках
+```
+
+Модуль **зависит** от:
+
+- `src/config` — `jwt.secret` и `jwt.accessTtl` (тема 2);
+- `src/prisma/client` — модель `User` для логина и `/auth/me` (тема 3);
+- `src/logger` — записи о входе/регистрации (тема 1);
+- `zod` — валидация тела запроса.
+
+Модуль **используется**:
+
+- `requireAuth` — почти всеми защищёнными REST-роутами: `/auth/me`, а также
+  `/users/*` (тема 6), `/chats/*` (тема 7), `/calls/*` (тема 8);
+- `JwtPayload` — типом сокет-слоя (`AuthSocket.user`) в `src/socket/index.ts`
+  (тема 1), который выполняет **аналогичную** проверку JWT на handshake, но
+  своим кодом (не вызывая `requireAuth`, т. к. это Express-, а не Socket.IO-API).
+
+### Как использовать / расширять
+
+- **Получить токен (клиент):**
+  `POST /auth/login` с телом `{ "phone": "+79991234567" }` → в ответе
+  `accessToken`. Дальше слать его в заголовке `Authorization: Bearer <token>`
+  для REST и в `auth.token` (или тем же заголовком) при подключении Socket.IO.
+- **Защитить новый роут:** повесьте `requireAuth` перед хендлером
+  (`router.get('/x', requireAuth, handler)`) и обращайтесь к `req.user.userId` /
+  `req.user.phone` — тип уже подхватится.
+- **Добавить поле в токен:** расширьте `JwtPayload`, положите поле при вызове
+  `signAccessToken` и учтите, что **старые токены** этого поля не содержат до
+  перевыпуска (TTL истечёт максимум через `accessTtl`).
+- **Ввести refresh-токены:** поле `config.jwt.refreshTtl` уже зарезервировано
+  (тема 2). Понадобится отдельный эндпоинт обмена и хранилище/ротация refresh —
+  сейчас их нет.
+- **Включить верификацию номера (OTP):** добавьте шаг отправки/проверки кода
+  перед созданием пользователя в `POST /auth/login`; провайдер конфигурируется
+  через `SMS_PROVIDER` / `TWILIO_*` (тема 2).
+- **Продакшн-обязательное:** переопределите `JWT_SECRET` (дефолт небезопасен) —
+  один и тот же секрет должен быть у всех инстансов, иначе токены не будут
+  проходить кросс-инстансно ни по REST, ни по WS.
